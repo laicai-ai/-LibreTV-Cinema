@@ -1,0 +1,411 @@
+# syntax=docker/dockerfile:1.7
+# LibreTV v2.24.6, customized player. AGPL-3.0-or-later
+FROM node:22-alpine AS builder
+WORKDIR /app
+RUN apk add --no-cache git && git init && git remote add origin https://github.com/LibreSpark/LibreTV.git && git fetch --depth=1 origin c1b4da6c55d3edc571f92b9f52378c2474bc2d97 && git checkout --detach FETCH_HEAD && rm -rf .git
+COPY <<'CINEMA_PATCH_END' /tmp/cinema.patch
+--- /dev/null
++++ b/src/components/cinema-touch.ts
+@@ -0,0 +1,104 @@
++// LibreTV custom watch view. Local rotation keeps portrait lock untouched.
++import type Artplayer from 'artplayer';
++import { formatTime } from '@/lib/utils';
++
++export function installCinemaTouch(art: Artplayer, frame: HTMLElement) {
++  const video = art.video;
++  const badge = document.createElement('div');
++  badge.className = 'cinema-feedback';
++  frame.append(badge);
++  const expand = art.template.$player.querySelector<HTMLElement>('.art-control-cinema');
++  let full = false;
++  let mode: 'idle'|'pending'|'hold'|'seek'|'bar' = 'idle';
++  let x = 0, y = 0, start = 0, time = 0, rate = 1;
++  let timer = 0;
++  const rotated = () => full && window.innerHeight > window.innerWidth;
++  const coords = (t: Touch) => rotated() ? [t.clientY,-t.clientX] : [t.clientX,t.clientY];
++  function reset() {
++    window.clearTimeout(timer);
++    if (mode === 'hold') video.playbackRate = rate;
++    mode = 'idle';
++    badge.textContent = '';
++  }
++  function toggle() {
++    reset();
++    full = !full;
++    frame.classList.toggle('cinema-wide', full);
++    document.documentElement.classList.toggle('cinema-locked', full);
++    expand?.setAttribute('aria-label', full ? '退出横屏' : '横屏全屏');
++    art.emit('resize');
++  }
++  function preview(value: number) {
++    time = Math.max(0, Math.min(video.duration, value));
++    const delta = Math.round(time-start);
++    badge.textContent = (delta > 0 ? '+' : '') + delta + ' 秒   ·   ' + formatTime(time);
++  }
++  function begin(e: TouchEvent) {
++    reset();
++    if (e.touches.length !== 1 || !(e.target instanceof Element)) return;
++    const t = e.touches[0];
++    [x,y] = coords(t);
++    start = video.currentTime;
++    if (e.target.closest('.art-progress') && rotated() && Number.isFinite(video.duration)) {
++      e.stopPropagation();
++      if (e.cancelable) e.preventDefault();
++      mode = 'bar';
++      const rect = art.template.$progress.getBoundingClientRect();
++      preview((x-rect.top) / Math.max(1,rect.height) * video.duration);
++      return;
++    }
++    if (e.target !== video) return;
++    mode = 'pending';
++    if (!video.paused) timer = window.setTimeout(() => {
++      if (mode !== 'pending' || video.paused) return;
++      mode = 'hold';
++      rate = video.playbackRate;
++      video.playbackRate = 3;
++      badge.textContent = '▶▶  3×';
++    }, 400);
++  }
++  function move(e: TouchEvent) {
++    if (mode === 'idle') return;
++    if (e.touches.length !== 1) return reset();
++    const [a,b] = coords(e.touches[0]);
++    const dx = a-x, dy = b-y;
++    if (mode === 'pending') {
++      if (Math.hypot(dx,dy) < 10) return;
++      window.clearTimeout(timer);
++      if (Math.abs(dx) <= Math.abs(dy) || !Number.isFinite(video.duration)) return reset();
++      mode = 'seek';
++    }
++    if (e.cancelable) e.preventDefault();
++    if (mode === 'bar') {
++      e.stopPropagation();
++      const rect = art.template.$progress.getBoundingClientRect();
++      preview((a-rect.top) / Math.max(1,rect.height) * video.duration);
++    } else if (mode === 'seek') {
++      preview(start + dx / Math.max(1,frame.clientWidth) * Math.min(120,video.duration));
++    }
++  }
++  function end(e: TouchEvent) {
++    if (mode !== 'idle' && mode !== 'pending' && e.cancelable) e.preventDefault();
++    if (mode === 'seek' || mode === 'bar') art.seek = time;
++    reset();
++  }
++  const esc = (e: KeyboardEvent) => { if (full && e.key === 'Escape') toggle(); };
++  const events = new AbortController();
++  const signal = events.signal;
++  const opts = {capture:true, passive:false, signal};
++  frame.addEventListener('touchstart',begin,opts);
++  frame.addEventListener('touchmove',move,opts);
++  frame.addEventListener('touchend',end,opts);
++  frame.addEventListener('touchcancel',reset,opts);
++  for (const name of ['pause','ended','emptied']) video.addEventListener(name, reset,{signal});
++  window.addEventListener('blur',reset,{signal});
++  window.addEventListener('resize',reset,{signal});
++  document.addEventListener('visibilitychange',reset,{signal});
++  document.addEventListener('keydown',esc,{signal});
++  return {toggle, holding:()=>mode === 'hold', dispose() {
++    events.abort();
++    if (full) toggle();
++    reset();
++    badge.remove();
++  }};
++}
+--- a/src/components/player-shell.tsx
++++ b/src/components/player-shell.tsx
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import { useEffect, useRef, useState } from 'react';
++import { installCinemaTouch } from './cinema-touch';
+ import Artplayer from 'artplayer';
+ import Hls, { type HlsConfig } from 'hls.js';
+ 
+@@ -567,8 +568,9 @@
+       setting: true,
+       playbackRate: true,
+       aspectRatio: true,
+-      fullscreen: true,
+-      fullscreenWeb: true,
++      fullscreen: !touchPointer,
++      fullscreenWeb: !touchPointer,
++      gesture: false,
+       // 恒传 true，不跟设置项走：库的 miniProgressBar 插件只在构造时注册、运行时不可换，
+       // 而它正是「控制栏显示时摘掉 art-mini-progress-bar」的唯一维护者。设置项只负责
+       // 「关掉时不保留类名」（见下方 control 监听 + 开关变化的 useEffect）。
+@@ -580,11 +582,16 @@
+       playsInline: true,
+       airplay: true,
+       hotkey: false,
+-      theme: '#2563eb',
++      theme: '#f7f7fa',
+       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
+       moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
+       // 上/下集放在播放键右侧：换集是看剧最高频的动作，不该让用户滚回页面下方找按钮
+       controls: [
++        ...(touchPointer ? [{
++          name: 'cinema', position: 'right' as const, index: 99,
++          html: '<svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></svg>',
++          tooltip: '横屏 / 退出', click: () => cinema?.toggle(),
++        }] : []),
+         {
+           name: 'prev-episode',
+           index: 11,
+@@ -613,6 +620,7 @@
+       },
+     });
+     artRef.current = art;
++    const cinema = installCinemaTouch(art, containerRef.current.parentElement!);
+ 
+     // 音量放大：起播后（src 已就绪）才挂 Web Audio 增益图，避免空 src / CORS 误判。
+     // 默认关闭（设置项 volumeBoost）：不接入时完全不碰音频链路。
+@@ -656,6 +664,7 @@
+      * 归位确实会派发 ratechange，无差别同步会把默认值自己写成 1，机制当场失效。
+      */
+     art.on('video:ratechange', () => {
++      if (cinema?.holding()) return;
+       const video = art.video;
+       if (video && video.playbackRate !== video.defaultPlaybackRate) {
+         video.defaultPlaybackRate = video.playbackRate;
+@@ -857,7 +866,7 @@
+           current.toggle(); showHint('播放/暂停'); e.preventDefault();
+           break;
+         case 'f': case 'F':
+-          current.fullscreen = !current.fullscreen; e.preventDefault();
++          if (touchPointer) cinema?.toggle(); else current.fullscreen = !current.fullscreen; e.preventDefault();
+           break;
+         // 标记类快捷键一律要求 Shift：这几键会直接写盘并影响整部剧，
+         // 单键太容易误触（误记片头 = 之后每集都被跳过一大段）
+@@ -902,10 +911,6 @@
+     };
+     document.addEventListener('keydown', shortcuts);
+ 
+-    // —— 移动端长按 3 倍速 ——
+-    let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+-    let isLongPress = false;
+-    let originalRate = 1.0;
+     const el = containerRef.current;
+ 
+     // 全屏时播放器覆盖整个视口，无法依赖 mouseleave 判断“移出播放器”。
+@@ -932,39 +937,9 @@
+       showControlsOnPointerMove();
+     }
+ 
+-    const onTouchStart = (e: TouchEvent) => {
+-      if (art.video?.paused) return;
+-      // 已有触控在处理时忽略新手指：否则第二指会把 originalRate 捕获成 3.0，
+-      // 松手后倍速永久卡在 3x；旧定时器句柄也会被覆盖成无法清除的幽灵触发
+-      if (isLongPress || longPressTimer) return;
+-      // 控制栏 / 设置面板上的长按不触发倍速（按住进度条拖动、长按倍速菜单项会误触）
+-      if ((e.target as HTMLElement).closest?.('.art-controls, .art-settings')) return;
+-      originalRate = art.video.playbackRate;
+-      longPressTimer = setTimeout(() => {
+-        if (art.video?.paused) return;
+-        art.video.playbackRate = 3.0;
+-        isLongPress = true;
+-        showHint('3 倍速');
+-      }, 500);
+-    };
+-    const onTouchEnd = () => {
+-      if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+-      if (isLongPress) {
+-        art.video.playbackRate = originalRate;
+-        isLongPress = false;
+-        showHint(`${originalRate} 倍速`);
+-      }
+-    };
+-    const onTouchMove = (e: TouchEvent) => {
+-      if (isLongPress) e.preventDefault();
+-    };
+     // ArtPlayer 的 contextmenu 组件只在桌面端初始化（移动端构造函数里跳过 init），
+     // 长按倍速因而会连带呼出系统原生菜单/气泡。播放器表面没有可用的原生菜单，统一抑制
+     const onContextMenu = (e: Event) => e.preventDefault();
+-    el?.addEventListener('touchstart', onTouchStart, { passive: false });
+-    el?.addEventListener('touchend', onTouchEnd);
+-    el?.addEventListener('touchcancel', onTouchEnd);
+-    el?.addEventListener('touchmove', onTouchMove, { passive: false });
+     el?.addEventListener('contextmenu', onContextMenu);
+ 
+     // 卸载与页面隐藏时保存进度
+@@ -989,10 +964,6 @@
+       volumeBoostRef.current = null;
+       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+-      el?.removeEventListener('touchstart', onTouchStart);
+-      el?.removeEventListener('touchend', onTouchEnd);
+-      el?.removeEventListener('touchcancel', onTouchEnd);
+-      el?.removeEventListener('touchmove', onTouchMove);
+       el?.removeEventListener('contextmenu', onContextMenu);
+       art.video?.removeEventListener('resize', reportVideoHeight);
+       el?.removeEventListener('mousemove', showControlsOnPointerMove);
+@@ -1007,6 +978,7 @@
+       getVideoPrefetcher().stop();
+       // 播放页可能仍持有读取接口：销毁前显式置空，避免「记录当前」读到已销毁实例
+       propsRef.current.onPlayerApi?.(null);
++      cinema?.dispose();
+       art.destroy();
+       artRef.current = null;
+     };
+@@ -1099,7 +1071,7 @@
+   }, [adFilter]);
+ 
+   return (
+-    <div className="relative w-full h-full">
++    <div className="cinema-stage relative w-full h-full">
+       <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
+       {showPoster && !error && (
+         <div
+--- /dev/null
++++ b/src/app/watch/cinema.css
+@@ -0,0 +1,69 @@
++.cinema {
++  color-scheme: dark;
++  color: white;
++  background: radial-gradient(ellipse at 40% 10%, #232833, transparent 58%),#09090b;
++  font-family: -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
++}
++.cinema > header {background: #101115d9; backdrop-filter: blur(24px); border:0}
++.cinema header :is(h1,button,a),.cinema main aside h2 { color:#fff }
++.cinema header p,.cinema aside p {color:#a6a6af}
++.cinema header button,.cinema header a,.cinema main aside button,.cinema-actions button {
++  background:#ffffff12; color:#fafafa; border:0; border-radius:999px; min-height:38px
++}
++.cinema header a,.cinema header button {margin:0;min-width:38px}
++.cinema header h1{font-size:15px}
++.cinema main>div.grid {grid-template-columns:minmax(0,1fr);gap:26px}
++.cinema main>div.grid>div {min-width:0}
++.cinema main .aspect-video {border-radius:20px;box-shadow:0 12px 55px #0007}
++.cinema-title {margin:24px 0 16px}
++.cinema-title p,.cinema-tip {font-size:13px;color:#acadb6}
++.cinema-title h2 {font-size:clamp(25px,4vw,34px);font-weight:700;line-height:1.25;letter-spacing:-.03em;margin-top:5px;overflow-wrap:anywhere}
++.cinema-actions button {font-size:14px;padding:0 18px;min-height:42px;font-weight:500}
++.cinema-actions button:nth-child(2):enabled {color:#121215;background:#fafafa;font-weight:600}
++.cinema-actions label {color:#ccc;font-size:13px}
++.cinema-actions input {appearance:none;background:#48484d;border-radius:40px;width:40px;height:24px;padding:3px;cursor:pointer}
++.cinema-actions input::before {content:'';display:block;width:18px;height:18px;background:white;border-radius:50%;transition:transform .18s}
++.cinema-actions input:checked {background:#30b964}
++.cinema-actions input:checked::before {transform:translateX(16px)}
++.cinema-tip {display:none}
++.cinema main aside {background:transparent;border-radius:0;border-top:1px solid #ffffff21;padding:18px 0 38px}
++.cinema main aside h2 {font-size:21px;font-weight:650}
++.cinema main aside .grid {gap:10px; padding:4px 0}
++.cinema main aside .grid button {border-radius:14px;min-height:48px;background:#ffffff10;font-size:15px;font-weight:550}
++.cinema main aside .grid button[aria-current] {background:white;color:black;box-shadow:none}
++.cinema main aside .grid button:not([aria-current]):hover {background:#ffffff25}
++.cinema-stage .art-video-player {--art-control-height:44px;--art-progress-height:4px}
++.cinema-stage .art-video-player .art-bottom {background:linear-gradient(transparent,rgba(0,0,0,.7));padding-top:15px}
++.cinema-stage .art-control-cinema {width:44px!important;min-width:44px}
++.cinema-stage .art-video {touch-action:pan-y pinch-zoom}
++.cinema-feedback:not(:empty) {position:absolute;top:22%;left:50%;transform:translateX(-50%);z-index:90;white-space:pre;pointer-events:none;background:#17171bcc;backdrop-filter:blur(18px);color:#fff;font:600 16px/1.3 -apple-system,sans-serif;font-variant-numeric:tabular-nums;border-radius:50px;padding:10px 20px}
++html.cinema-locked,html.cinema-locked body {overflow:hidden;overscroll-behavior:none}
++.cinema .cinema-stage.cinema-wide {position:fixed;inset:0 auto auto 0;width:100vw;height:100vh;width:100dvw;height:100dvh;z-index:2147483600;background:black;touch-action:none}
++.cinema-wide .art-video {touch-action:none}
++.cinema-wide .art-control-cinema svg {transform:rotate(180deg) scale(.8)}
++.cinema-wide .art-bottom {padding-inline:max(22px,env(safe-area-inset-left),env(safe-area-inset-right))!important;padding-bottom:max(8px,env(safe-area-inset-bottom))!important}
++@media (orientation:portrait){
++  .cinema .cinema-stage.cinema-wide {width:100vh;height:100vw;width:100dvh;height:100dvw;transform-origin:0 0;transform:rotate(90deg) translateY(-100%)}
++  .cinema-wide .art-bottom {padding-inline:max(26px,env(safe-area-inset-top),env(safe-area-inset-bottom))!important;padding-bottom:8px!important}
++}
++@media (pointer:coarse){
++  .cinema-tip {display:block;margin-top:18px;font-size:12px}
++}
++@media(max-width:640px){
++  .cinema main {padding:0 18px}
++  .cinema main .aspect-video {margin-inline:-18px;border-radius:0}
++  .cinema main>div.grid {gap:20px}
++  .cinema header>div {gap:8px;height:62px}
++  .cinema header p {display:none}
++  .cinema-title {margin:20px 0 14px}
++  .cinema-actions {gap:8px}
++  .cinema-actions button {padding:0 12px;font-size:13px}
++  .cinema-actions label {font-size:12px}
++  .cinema main aside .grid {gap:8px}
++  .cinema main aside .grid button {min-height:44px;border-radius:12px}
++  .cinema-wide .art-controls .art-control-prev-episode,.cinema-wide .art-controls .art-control-next-episode {display:flex!important}
++}
++@media(max-width:410px){
++  .cinema-actions label{margin:4px 0 0;width:100%;flex-direction:row-reverse;justify-content:space-between}
++  .cinema-actions button {flex:1;padding:0 5px}
++}
+--- a/src/app/watch/page.tsx
++++ b/src/app/watch/page.tsx
+@@ -1,5 +1,6 @@
+ 'use client';
+ 
++import './cinema.css';
+ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import dynamic from 'next/dynamic';
+ import { useRouter, useSearchParams } from 'next/navigation';
+@@ -292,7 +293,7 @@
+   }
+ 
+   return (
+-    <div className="min-h-screen flex flex-col">
++    <div className="cinema min-h-screen flex flex-col">
+       <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur border-b border-line">
+         <div className="max-w-7xl mx-auto px-3 sm:px-4 h-14 flex items-center gap-1.5 sm:gap-3">
+           <BackButton />
+@@ -385,7 +386,11 @@
+             </div>
+ 
+             {/* 操作栏 */}
+-            <div className="flex flex-wrap items-center gap-2 mt-3">
++            <section className="cinema-title">
++              <p>{source.name} {episodes.length > 0 && ` · 第 ${currentIndex+1} 集 / 共 ${episodes.length} 集`}</p>
++              <h2>{videoTitle}</h2>
++            </section>
++            <div className="cinema-actions flex flex-wrap items-center gap-2 mt-3">
+               <button
+                 className="btn-ghost btn-sm"
+                 disabled={currentIndex <= 0}
+@@ -427,6 +432,7 @@
+               </label>
+             </div>
+ 
++            <p className="cinema-tip">左右滑动调整进度　·　长按 3 倍速</p>
+             <SkipMarkPanel
+               open={skipPanelOpen}
+               onClose={() => setSkipPanelOpen(false)}
+@@ -452,7 +458,7 @@
+           <aside className="bg-surface-raised rounded-lg p-3 h-fit">
+             <div className="flex items-center justify-between gap-2 mb-2.5">
+               <h2 className="text-sm font-semibold text-content">
+-                剧集列表{episodes.length > 0 && `（${episodes.length}）`}
++                选集
+               </h2>
+               {/* 排列开关紧贴它所作用的列表：放在这里才看得出它管的是这一栏的顺序 */}
+               {episodes.length > 1 && (
+@@ -537,6 +543,7 @@
+   return (
+     <button
+       ref={ref}
++      aria-current={active ? "true" : undefined}
+       className={cn('btn btn-sm !px-1.5 text-center truncate', active ? 'episode-active' : 'btn-ghost')}
+       title={episodeTooltip(label, index)}
+       onClick={onClick}
+CINEMA_PATCH_END
+RUN git apply /tmp/cinema.patch && npm ci --no-audit --no-fund
+ENV DOCKER_BUILD=1
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+# ---- 运行阶段 ----
+FROM node:22-alpine AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV PORT=8080
+ENV HOSTNAME=0.0.0.0
+
+# 非 root 用户
+RUN addgroup -S nodejs && adduser -S nextjs -G nodejs
+
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder /app/public ./public
+
+USER nextjs
+
+EXPOSE 8080
+CMD ["node", "server.js"]
